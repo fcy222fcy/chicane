@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -795,13 +797,20 @@ func TestAttackerIntelHardening_HAProxySanitizeNFTablesMaxTTLAndNoResurrect(t *t
 	assert.Contains(t, string(hapOut), "\n198.51.100.33/32\n")
 
 	// nftables export must atomically flush and repopulate sets with the greatest remaining timeout
-	// per canonical IP (~1800s, not 120s).
+	// per canonical IP (~1800s, not 120s). FormatAttackerIntel recomputes remaining TTL against
+	// time.Now(), so assert a bounded window instead of a fixed prefix (a fast run yields 1800s,
+	// while a slower run yields 1799s..1790s).
 	_, nftOut, err := FormatAttackerIntel(snap, "nftables")
 	require.NoError(t, err)
 	assert.Contains(t, string(nftOut), "flush set inet chicane_block blocked_v4\n")
 	assert.Contains(t, string(nftOut), "add element inet chicane_block blocked_v4 { ")
 	assert.NotContains(t, string(nftOut), "timeout 120s")
-	assert.Contains(t, string(nftOut), "198.51.100.33 timeout 179")
+	match := regexp.MustCompile(`198\.51\.100\.33 timeout (\d+)s`).FindStringSubmatch(string(nftOut))
+	require.Len(t, match, 2, "expected remaining timeout for 198.51.100.33 in nftables export")
+	ttlSec, err := strconv.Atoi(match[1])
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, ttlSec, 1780, "must keep the 1800s long record, not the 120s short one")
+	assert.LessOrEqual(t, ttlSec, 1800, "remaining TTL cannot exceed the original 1800s")
 
 	// overrideTTL must never resurrect already-expired records.
 	overridden, err := FilterAttackerIntelByAllowlist(snap, nil, 30*time.Minute)
